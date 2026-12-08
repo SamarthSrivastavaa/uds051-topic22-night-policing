@@ -1,0 +1,433 @@
+
+==============================================================================
+1. PROBLEM FORMULATION
+==============================================================================
+Business question : Are Indian city police stations deployed and equipped
+                    well enough at night, and where do the gaps hurt most?
+Universe           : All urban police stations in 10 large Indian cities and
+                    every Dial-112 (ERSS) call they received in calendar 2025.
+Sample             : 150 stations (12-20 per city) and their 2025 call log
+                    (synthetic, seed = roll no. 12413003).
+Unit of analysis   : (a) the call, (b) the station-night.
+Hypotheses
+  H1 : Mean night-time arrival time differs across area types (ANOVA).
+  H2 : SLA breach (> 15 min) is associated with time band, night vs day (chi-sq).
+  H3 : Stations with more night officers per lakh people have a lower
+       90th-percentile night arrival time (Pearson r < 0).
+  H4 : Crimes against women form a larger share of night calls where street-
+       light coverage is below the median (chi-sq on 2x2).
+
+==============================================================================
+2. DATA EXPLORATION (CSV + JSON)
+==============================================================================
+JSON top-level keys : ['source', 'year', 'timezone', 'records']
+One raw JSON record :
+{
+  "call_id": "ERSS250000001",
+  "ps_code": "PS-DEL-001",
+  "ts": "2025-09-16T15:50:00+05:30",
+  "event": {
+    "category": "Missing person/Other",
+    "priority": "P2"
+  },
+  "caller": {
+    "gender": "M",
+    "age_band": "18-30"
+  },
+  "response": {
+    "dispatch_min": 0.7,
+    "arrival_min": 13.6,
+    "status": "closed"
+  }
+}
+
+Shapes  stations (150, 20) | calls (43333, 10) | audit (138, 9)
+
+--- Station master: data types ----------------------------------------------
+float64    11
+str         6
+int64       3
+
+--- Station master: summary of key numeric columns --------------------------
+                          count   mean    std   min    25%    50%    75%    max
+area_km2                  150.0   20.5   76.8   3.0    6.1    8.1   11.3  740.0
+resident_pop_k            150.0  146.4   92.1  21.0   79.8  126.8  191.9  655.4
+night_shift_officers      150.0   55.7   34.6  12.0   32.0   46.5   69.8  209.0
+night_pcr_vehicles        146.0    3.2    1.8   1.0    2.0    3.0    4.0   10.0
+streetlight_coverage_pct  141.0   66.5   15.3  17.0   55.7   68.3   76.9  112.0
+cctv_cameras              140.0  232.6  144.2  70.0  141.0  198.5  255.2  930.0
+
+--- Call log: flattened columns ---------------------------------------------
+['call_id', 'ps_code', 'ts', 'event_category', 'event_priority', 'caller_gender', 'caller_age_band', 'response_dispatch_min', 'response_arrival_min', 'response_status']
+
+--- Call log: category counts -----------------------------------------------
+event_category
+Assault/Brawl           8130
+Theft/Snatching         7534
+Crime against women     6196
+Domestic dispute        5151
+Road accident           4828
+Public nuisance         4523
+Missing person/Other    4170
+Burglary                2801
+
+==============================================================================
+3. VERACITY AUDIT
+==============================================================================
+                                      issue  rows  pct
+                     Duplicate call_id rows   429 0.99
+Arrival time missing (unattended/cancelled)  1930 4.45
+              Arrival = 999 (sentinel code)   215 0.50
+             Arrival negative (clock error)    86 0.20
+              Arrival earlier than dispatch   748 1.73
+                      Caller gender missing   258 0.60
+                    Timestamps outside 2025     0 0.00
+            Calls with unknown station code     0 0.00
+      Station: streetlight coverage > 100 %     1 0.67
+  Station: area_km2 > 150 (likely hectares)     3 2.00
+
+--- Missing values in station master ----------------------------------------
+streetlight_coverage_pct     9
+women_officers_night        10
+night_pcr_vehicles           4
+cctv_cameras                10
+
+After cleaning: 42,904 unique calls, 39,930 with a valid arrival time.
+
+==============================================================================
+4. MISSING-VALUE IMPUTATION (masking experiment)
+==============================================================================
+            streetlight_coverage_pct  cctv_cameras  women_officers_night  night_pcr_vehicles  Mean RMSE / SD
+Mean                           15.08        155.46                  3.27                1.77            0.99
+Median                         15.06        160.29                  3.28                1.79            1.00
+k-NN (k=5)                     10.96         72.52                  2.61                1.45            0.69
+Regression                     10.42         23.42                  2.50                1.38            0.58
+
+Lowest normalised error: Regression  -> used to fill the station master.
+   [figure saved] figures/t22_fig01_imputation_rmse.png
+
+==============================================================================
+5. OUTLIER DETECTION (Z-score vs Tukey IQR)
+==============================================================================
+Night arrival times: n = 17,291, mean = 11.3, median = 10.4, skew = 1.49
+Z-score rule |z| > 3  :  226 outliers  (cut-off 25.4 min)
+Tukey fences          :  546 outliers  (fences -0.5 / 21.9 min)
+Flagged by both       :  226
+On log scale |z| > 3  :   44  (skew after log = 0.06)
+Reading: the data are right-skewed, so the mean+3SD cut-off sits far out and
+misses long waits that the IQR fence catches. These long waits are real
+service failures, not errors -- they are flagged, NOT deleted.
+   [figure saved] figures/t22_fig02_outliers_z_vs_iqr.png
+
+==============================================================================
+6. NOISE SMOOTHING BY BINNING (equal-frequency, 5 bins)
+==============================================================================
+ raw  bin  by_mean  by_median  by_boundary
+17.0    1     43.9      44.45         17.0
+44.6    1     43.9      44.45         51.9
+52.8    2     59.0      58.75         52.8
+58.9    2     59.0      58.75         52.8
+65.6    3     68.5      68.50         65.6
+68.5    3     68.5      68.50         71.2
+71.2    3     68.5      68.50         71.2
+74.6    4     74.7      74.60         71.5
+77.7    4     74.7      74.60         77.7
+83.7    5     84.9      83.70         77.8
+Variance raw 213.5 -> by bin means 194.1
+
+==============================================================================
+7. FEATURE ENGINEERING (station-night level)
+==============================================================================
+                         count    mean     std    min    25%     50%     75%     max
+night_calls              150.0  125.81   53.81  39.00  83.25  122.00  152.75  397.00
+night_calls_per_lakh     150.0  125.32  100.58  43.70  67.73   90.33  143.01  660.87
+night_p90_arrival        150.0   16.80    2.79  11.58  14.78   16.57   18.51   32.54
+night_breach_rate        150.0    0.18    0.11   0.01   0.09    0.15    0.24    0.80
+officers_per_lakh_night  150.0   46.22   20.33  14.87  33.16   40.52   52.47  123.08
+caw_share_night          150.0    0.13    0.04   0.03   0.10    0.12    0.15    0.23
+
+==============================================================================
+8. SCHEMA INTEGRATION WITH THE NGO AUDIT
+==============================================================================
+Schema mapping (NGO -> master):
+  PoliceStation -> station_name (needs normalising)  | City -> city (aliases)
+  population_lakh -> resident_pop_k  (x100, unit conflict)
+  streetlights_working_pct vs streetlight_coverage_pct (value conflict)
+
+Exact key matches after normalising: 138 of 138
+Matches after fuzzy step         : 138 of 138
+Repeat audits found: 12 rows -> kept latest, 132 stations remain
+Population: NGO figure is +2.9% vs master on average (after lakh->thousand fix). Master kept as authoritative.
+Streetlights: NGO 'working' is -6.2 points vs official 'coverage'. Kept both -- they measure different things.
+Stations with no audit record: 18
+
+==============================================================================
+9. REDUNDANCY ANALYSIS
+==============================================================================
+  r(resident_pop_k, night_pop_k) = +0.984  p = 3.0e-113  -> REDUNDANT (|r|>0.9)
+  r(sanctioned_strength, actual_strength) = +0.988  p = 4.4e-121  -> REDUNDANT (|r|>0.9)
+  r(actual_strength, night_shift_officers) = +0.951  p = 1.5e-77  -> REDUNDANT (|r|>0.9)
+  r(streetlight_coverage_pct, streetlights_working_pct) = +0.869  p = 1.3e-41  -> keep both
+  r(felt_unsafe_after_10pm_pct, women_felt_unsafe_pct) = +0.902  p = 3.5e-49  -> REDUNDANT (|r|>0.9)
+Decision: for modelling keep night_pop_k (drop resident_pop_k), keep
+actual_strength (drop sanctioned_strength) and use one perception score
+(felt_unsafe_after_10pm_pct). night_shift_officers is kept because it is
+the policy lever itself, even though it tracks actual_strength closely.
+
+chi-sq area_type x pink_patrol: chi2 = 20.97, dof = 4, p = 0.0003, Cramer's V = 0.37
+pink_patrol  No  Yes
+area_type           
+Commercial    9    9
+Industrial   12    6
+Mixed-use    11   20
+Peri-urban   15    2
+Residential  50   16
+   [figure saved] figures/t22_fig03_correlation.png
+
+==============================================================================
+10. HYPOTHESIS TESTING
+==============================================================================
+
+--- H1  One-way ANOVA: night arrival time by area type ----------------------
+             count   mean  median   std
+area_type                              
+Commercial    1674  11.09    10.3  4.68
+Industrial    1278  11.53    10.7  4.79
+Mixed-use     4475  11.63    10.8  4.77
+Peri-urban    1434  12.71    11.5  5.47
+Residential   8430  10.82    10.0  4.46
+F = 62.03, p = 3.91e-52, eta-squared = 0.014
+Levene (equal variances) p = 4.65e-11 -> variances differ, so the
+rank-based Kruskal-Wallis is checked too: H = 239.6, p = 1.15e-50
+Tukey HSD pairs with p < 0.05:
+   Commercial   vs Mixed-use    diff = -0.54 min  p = 0.00059
+   Commercial   vs Peri-urban   diff = -1.62 min  p = 4.19e-12
+   Industrial   vs Peri-urban   diff = -1.18 min  p = 5.23e-10
+   Industrial   vs Residential  diff = +0.71 min  p = 3.79e-06
+   Mixed-use    vs Peri-urban   diff = -1.08 min  p = 4.44e-12
+   Mixed-use    vs Residential  diff = +0.81 min  p = 4.19e-12
+   Peri-urban   vs Residential  diff = +1.90 min  p = 4.19e-12
+Decision: reject H0 -- mean night arrival time is not the same across area types.
+
+--- H2  Chi-square: SLA breach x time band ----------------------------------
+breach  Breach  Within 15 min
+band                         
+Day       5243          17396
+Night     2986          14305
+Breach rate: Night 17.3%  vs  Day 23.2%
+chi2 = 207.5, p = 4.80e-47 -> reject H0 (breach depends on time band).
+
+--- H3  Pearson: officers per lakh (night) vs P90 night arrival -------------
+Pearson r = -0.146 (p = 7.48e-02); Spearman rho = -0.081 (p = 3.26e-01)
+For comparison, PCR vans per 10 km2 vs P90 arrival: r = -0.701 (p = 1.62e-23)
+Decision: H3 is NOT supported at the 5% level (weak, non-significant r).
+Reading: head-count per lakh people matters less than vehicles per unit
+area -- night response is a distance problem more than a staffing one.
+
+--- H4  Chi-square: crimes against women share, low vs high streetlight -----
+caw                  CAW  Other
+light_grp                      
+Above median light  1082   8297
+Below median light  1048   6864
+CAW share: {'Above median light': 11.54, 'Below median light': 13.25}
+chi2 = 11.45, p = 7.15e-04
+Odds ratio (dark vs lit) = 1.17 -> reject H0; the effect is real but modest.
+
+==============================================================================
+11. LEAKAGE-FREE PIPELINE: will this night call breach 15 minutes?
+==============================================================================
+Rows: train 13,832 / test 3,459; breach prevalence 0.173
+                  model                           setup  cv_auc_mean  cv_auc_sd  test_auc
+    Logistic regression                  clean pipeline        0.669      0.007     0.665
+Hist. gradient boosting                  clean pipeline        0.662      0.011     0.655
+    Logistic regression LEAKY (target rate on all rows)        0.686      0.014     0.678
+The leaky version looks better only because each station's breach rate was
+computed with the very rows it is later tested on. Inside the clean pipeline,
+imputation, scaling and target-encoding are re-fitted on each training fold.
+
+==============================================================================
+12. DATA REDUCTION
+==============================================================================
+
+--- 12a  PCA on 10 standardised station features ----------------------------
+Explained variance: PC1=0.324 PC2=0.201 PC3=0.146 PC4=0.084 PC5=0.070 PC6=0.059 PC7=0.043 PC8=0.031 PC9=0.027 PC10=0.014
+Components needed for 90% variance: 7 of 10
+                           PC1   PC2   PC3
+night_pop_k              -0.21  0.49 -0.01
+area_km2                 -0.38 -0.18  0.02
+nightlife_index           0.33  0.01  0.40
+slum_pct                 -0.19 -0.40 -0.18
+streetlight_coverage_pct  0.38  0.31  0.18
+officers_per_lakh_night   0.36 -0.41  0.05
+pcr_per_10km2             0.33  0.07 -0.57
+night_calls_per_lakh      0.41 -0.38  0.09
+night_p90_arrival        -0.27 -0.21  0.59
+caw_share_night          -0.20 -0.33 -0.30
+   [figure saved] figures/t22_fig04_pca.png
+
+--- 12b  Haar wavelet compression of the hourly call series -----------------
+  keep    2% of coefficients -> compression   50:1, RMSE 2.65 calls/h, r(original, rebuilt) = 0.532
+  keep    5% of coefficients -> compression   20:1, RMSE 2.36 calls/h, r(original, rebuilt) = 0.658
+  keep   10% of coefficients -> compression   10:1, RMSE 2.02 calls/h, r(original, rebuilt) = 0.763
+   [figure saved] figures/t22_fig05_haar_wavelet.png
+
+--- 12c  Parametric numerosity reduction: log-linear regression -------------
+log(night_calls) = 1.967 + 0.4444*log_night_pop + 0.0979*nightlife + 0.0063*slum_pct + 0.0027*streetlight
+R-squared = 0.849; MAPE = 12.5%
+150 station counts are now summarised by 5 parameters.
+
+--- 12d  Clustering (k-Means) as numerosity reduction -----------------------
+Silhouette by k: {2: 0.243, 3: 0.262, 4: 0.26, 5: 0.215, 6: 0.222}
+Using k = 3; 150 stations reduced to 3 centroids:
+         night_calls_per_lakh  night_p90_arrival  night_breach_rate  caw_share_night  officers_per_lakh_night  streetlight_coverage_pct  pcr_per_10km2  stations
+cluster                                                                                                                                                         
+0                      363.94              15.31               0.12             0.11                    92.13                     83.43           5.80        15
+1                      105.95              19.14               0.26             0.14                    42.10                     58.67           2.20        65
+2                       92.17              14.95               0.11             0.12                    40.20                     69.21           4.67        70
+
+--- 12e  Stratified vs simple random sampling (10% of night calls) ----------
+Strata = city x category = 80
+Largest stratum-share error: stratified 0.031 pts | simple random (avg of 30) 0.679 pts
+
+==============================================================================
+13. TRANSFORMATION
+==============================================================================
+
+--- 13a  Outlier-robust normalisation of night calls per lakh ---------------
+                       mean    50%    min     max     std
+raw                  125.32  90.33  43.70  660.87  100.58
+min-max                0.13   0.08   0.00    1.00    0.16
+z-score               -0.00  -0.35  -0.81    5.34    1.00
+robust (median/IQR)    0.47   0.00  -0.62    7.58    1.34
+Middle 50% of stations squeezed into a min-max width of 0.118; robust scaling gives them width 0.970.
+
+--- 13b  Supervised (entropy-based) discretisation of PCR vans per 10 km2 ---
+Entropy cut points: [2.13, 2.75, 3.55]
+                stations  high_breach_share  mean_breach
+pcr_band                                                
+(-inf, 2.125]         36               1.00         0.29
+(2.125, 2.752]        30               0.77         0.20
+(2.752, 3.553]        28               0.43         0.17
+(3.553, inf]          56               0.07         0.09
+Equal-width bins for comparison (share of high-breach stations):
+pcr_per_10km2
+(1.104, 3.801]     0.73
+(3.801, 6.486]     0.10
+(6.486, 9.172]     0.00
+(9.172, 11.858]    0.00
+
+==============================================================================
+14. OLAP DATA CUBE (night calls)
+==============================================================================
+Base cuboid: 8,575 cells (6 dimensions, 3 measures)
+
+--- Roll-up: city -> all cities (calls, breach %) ---------------------------
+      calls  breach_pct
+city                   
+BLR    2072        20.4
+HYD    1572        19.0
+JAI    1610        18.7
+MUM    2314        18.7
+PUN    1576        17.3
+LKO    1685        17.0
+DEL    2568        16.6
+KOL    1907        16.3
+CHE    1633        15.4
+AMD    1935        13.2
+ALL cities: calls = 18,872, breach = 17.3%
+
+--- Drill-down: DEL -> zone -> hour band (breach %) -------------------------
+hour_band  22-24  00-02  02-04  04-06
+zone                                 
+Central      7.0    6.8   14.9   11.4
+East        13.5   15.3   10.8   17.5
+North       16.9   16.5   12.8   15.3
+South       22.7   17.2   27.6   18.8
+West        22.4   29.9   23.6   33.3
+
+--- Slice: event_category = 'Crime against women' (median arrival by city) --
+city
+KOL     9.1
+AMD     9.2
+DEL     9.5
+PUN     9.5
+CHE     9.8
+BLR    10.2
+MUM    10.3
+LKO    10.3
+JAI    10.4
+HYD    10.9
+
+--- Dice: cities {DEL, MUM, BLR} x area {Residential, Peri-urban} x Q4 ------
+                  calls  breach_pct
+city area_type                     
+BLR  Peri-urban      36        63.6
+     Residential    215        15.2
+DEL  Peri-urban      42        25.6
+     Residential    269         8.5
+MUM  Peri-urban      29        37.9
+     Residential    338        14.7
+
+--- Pivot: area type x hour band (breach %) ---------------------------------
+hour_band    22-24  00-02  02-04  04-06
+area_type                              
+Commercial    14.7   18.4   15.8   19.3
+Industrial    19.3   19.4   17.3   16.8
+Mixed-use     20.8   18.1   19.5   18.0
+Peri-urban    27.3   24.4   23.8   28.6
+Residential   15.0   14.2   15.7   13.5
+   [figure saved] figures/t22_fig06_olap_pivot.png
+
+==============================================================================
+15. DISTRIBUTION CHARTS
+==============================================================================
+   [figure saved] figures/t22_fig07_hist_ecdf.png
+   [figure saved] figures/t22_fig08_box_violin.png
+
+==============================================================================
+16. NIGHT RISK INDEX (NRI) AND DEPLOYMENT GAP
+==============================================================================
+Weights: {'Incidence': 0.3, 'Vulnerability': 0.25, 'Response gap': 0.25, 'Deployment deficit': 0.2}
+Sensitivity (each weight +/-0.05): Tier 1 overlap with base list min 93%, mean 95% over 8 variants
+tier
+Tier 3 - Routine     75
+Tier 2 - Watch       45
+Tier 1 - Priority    30
+
+Top-10 priority stations:
+station_id      city   area_type   NRI  night_calls_per_lakh  night_p90_arrival  night_breach_rate  officers_per_lakh_night  officer_gap
+PS-BLR-011 Bengaluru  Peri-urban 100.0                 87.36              32.54               0.80                    14.87         50.0
+PS-DEL-009     Delhi  Industrial  99.3                237.45              21.42               0.30                    52.12         29.0
+PS-BLR-007 Bengaluru  Industrial  98.7                238.56              18.76               0.25                    45.75         21.0
+PS-MUM-003    Mumbai  Commercial  98.0                178.67              22.16               0.50                    54.67         36.0
+PS-DEL-006     Delhi   Mixed-use  97.3                143.60              19.72               0.35                    33.30         41.0
+PS-JAI-009    Jaipur  Commercial  96.7                336.17              17.88               0.29                    93.62         11.0
+PS-JAI-002    Jaipur Residential  96.0                107.10              20.60               0.39                    28.86         64.0
+PS-HYD-005 Hyderabad  Peri-urban  95.3                 73.80              22.74               0.49                    40.59          6.0
+PS-LKO-009   Lucknow  Industrial  94.7                195.12              16.86               0.22                    48.78         12.0
+PS-LKO-004   Lucknow  Commercial  94.0                660.87              14.36               0.03                   104.35         12.0
+
+Tier summary:
+                   stations  night_calls_per_lakh  p90_arrival  breach  officers_per_lakh  net_gap
+tier                                                                                              
+Tier 3 - Routine         75                 82.08        15.39    0.12              39.38  -1227.0
+Tier 2 - Watch           45                135.49        17.98    0.22              50.77    523.0
+Tier 1 - Priority        30                218.15        18.56    0.25              56.50    703.0
+
+Budget-neutral redeployment moves about 1380 of 8,356 night officers (16.5%).
+   [figure saved] figures/t22_fig09_risk_tiers.png
+
+==============================================================================
+17. EXECUTIVE DASHBOARD
+==============================================================================
+   [figure saved] figures/t22_fig10_executive_dashboard.png
+
+==============================================================================
+18. OUTPUT FILES
+==============================================================================
+   t22_calls_clean.csv
+   t22_olap_cube.csv
+   t22_stations_integrated.csv
+   t22_veracity_audit.csv
+
+Done.

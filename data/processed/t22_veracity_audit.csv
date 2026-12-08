@@ -1,0 +1,11 @@
+issue,rows,pct
+Duplicate call_id rows,429,0.99
+Arrival time missing (unattended/cancelled),1930,4.45
+Arrival = 999 (sentinel code),215,0.5
+Arrival negative (clock error),86,0.2
+Arrival earlier than dispatch,748,1.73
+Caller gender missing,258,0.6
+Timestamps outside 2025,0,0.0
+Calls with unknown station code,0,0.0
+Station: streetlight coverage > 100 %,1,0.67
+Station: area_km2 > 150 (likely hectares),3,2.0
